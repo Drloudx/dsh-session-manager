@@ -84,4 +84,4 @@ npm run smoke        # 无浏览器冒烟测试（设置 DSH_WEB_URL 或 DSH_WEB
 
 ## License
 
-BSD-3-Clause
+MIT
