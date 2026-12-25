@@ -1,6 +1,6 @@
 {
   "name": "@dsh-external/session-console",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "DSH 会话管理插件：按工作区列出会话（标题/活动时间/轮次/日志大小）、清理空会话、批量删除、归档（侧边栏全局面板 + host 工具 + webServer API）",
   "private": true,
   "type": "module",
