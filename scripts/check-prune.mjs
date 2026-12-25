@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, mkdirSync, writeFileSync, existsSync } from 'node:fs'
+import { mkdtempSync, rmSync, mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { apply } from '../lib/index.js'
@@ -82,37 +82,49 @@ try {
       list: () => [{ id: 'test-workspace', title: 'Test', sessionIds: ids, detachSession: async (id) => detached.push(id) }],
     },
   }
-  let route
+  const routes = []
   const ctx = {
     effect: (fn) => fn(),
     get: (key) => services[key],
     tools: { register: (tool) => registered.set(tool.name, tool) },
-    webServer: { register: (spec) => { route = spec } },
+    webServer: { register: (spec) => { routes.push(spec) } },
   }
+  services.webServer = ctx.webServer
   apply(ctx, { dshHome: testHome })
   /**
    * 写接口带信任栅栏：必须提供 `headers`，且 Host 为回环地址。
    * 这也让"非本机来源被拒"第一次有了测试覆盖（以前栅栏不存在、也没有任何断言）。
    */
-  const call = async (body, path = '/prune', expectedStatus = 200, headers = { host: '127.0.0.1:3080' }) => {
+  const callRaw = async (rawBody, path, expectedStatus, headers = { host: '127.0.0.1:3080' }) => {
     let status, payload
+    const fullUrl = path === '/policy' || path.startsWith('/policy?')
+      ? '/dsh-session-manager' + path
+      : '/dsh-session-manager/api' + path
+    const pathname = fullUrl.split('?')[0]
+    const route = routes.find((spec) => spec.path === pathname || (spec.kind === 'prefix' && pathname.startsWith(spec.path + '/')))
+    assert.ok(route, '找不到路由: ' + fullUrl)
     const req = {
-      method: 'POST', url: '/dsh-session-manager/api' + path, headers,
-      on: (event, cb) => { if (event === 'data') cb(JSON.stringify(body)); if (event === 'end') cb() },
+      method: 'POST', url: fullUrl, headers,
+      resume: () => {},
+      on: (event, cb) => { if (event === 'data') cb(rawBody); if (event === 'end') cb() },
     }
     await route.handler(req, { writeHead: (code) => { status = code }, end: (value) => { payload = JSON.parse(value) } })
     assert.equal(status, expectedStatus)
     return payload
   }
+  const call = (body, path = '/prune', expectedStatus = 200, headers = { host: '127.0.0.1:3080' }) =>
+    callRaw(JSON.stringify(body), path, expectedStatus, headers)
   const preview = await call({ current: 'current' })
-  assert.deepEqual(preview.targets.map((row) => row.id).sort(), ['blank', 'changed-after-preview'])
+  // 口径：手动清理只碰「已归档」的空会话，未归档的 blank 再空也不清理
+  assert.deepEqual(preview.targets.map((row) => row.id).sort(), ['archived'])
   assert.equal(detached.length, 0)
 
   // ── 信任栅栏：非本机来源 / 跨站标记 / 陌生 Origin 一律 403，且不得改动任何数据 ──
   const denied = async (label, headers) => {
+    const beforeDetached = detached.length
     const res = await call({ current: 'current', confirm: true, ids }, '/prune', 403, headers)
     assert.equal(res.ok, false, label + ' 应被拒绝')
-    assert.equal(detached.length, 0, label + ' 不得改动数据')
+    assert.equal(detached.length, beforeDetached, label + ' 不得改动数据')
   }
   await denied('局域网 Host', { host: '192.168.1.9:3080' })
   await denied('回环但跨站标记', { host: '127.0.0.1:3080', 'sec-fetch-site': 'cross-site' })
@@ -122,23 +134,27 @@ try {
 
   blank.delete('changed-after-preview')
   const result = await call({ current: 'current', confirm: true, ids })
-  assert.deepEqual(result.targets.map((row) => row.id), ['blank'])
-  assert.deepEqual(detached, ['blank'])
+  assert.deepEqual(result.targets.map((row) => row.id), ['archived'])
+  assert.deepEqual(detached, ['archived'])
+  // blank 从未归档，必须仍然存在
+  assert.equal(detached.includes('blank'), false)
   assert.deepEqual((await call({ confirm: true, ids: [] })).targets, [])
 
-  ids.push('sub-cold', 'sub-live', 'sub-running', 'sub-archived', 'sub-current', 'sub-became-live')
+  ids.push('sub-cold', 'sub-live', 'sub-running', 'sub-archived', 'sub-archived-2', 'sub-current', 'sub-became-live')
   liveIds.add('sub-live')
   runningIds.add('sub-live')
   runningIds.add('sub-running')
-  services.workspaceRegistry.archivedSessionIds.push('sub-archived')
+  services.workspaceRegistry.archivedSessionIds.push('sub-archived', 'sub-archived-2')
   const subPreview = await call({ current: 'sub-current' }, '/prune-subagents')
-  assert.deepEqual(subPreview.targets.map((row) => row.id).sort(), ['sub-became-live', 'sub-cold'])
-  liveIds.add('sub-became-live')
-  runningIds.add('sub-became-live')
+  // 只有「已归档、非运行、非当前」的子代理会被清理；未归档的 sub-cold 不再被动
+  assert.deepEqual(subPreview.targets.map((row) => row.id).sort(), ['sub-archived', 'sub-archived-2'])
+  // 预览之后 sub-archived-2 变成运行中：确认执行时必须跳过它
+  runningIds.add('sub-archived-2')
   detached.length = 0
   const subResult = await call({ current: 'sub-current', confirm: true, ids }, '/prune-subagents')
-  assert.deepEqual(subResult.deleted.map((row) => row.id), ['sub-cold'])
-  assert.deepEqual(detached, ['sub-cold'])
+  assert.deepEqual(subResult.deleted.map((row) => row.id), ['sub-archived'])
+  assert.deepEqual(detached, ['sub-archived'])
+  runningIds.delete('sub-archived-2')
 
   detached.length = 0
   await call({ ids: ['content'] }, '/delete', 400)
@@ -205,6 +221,124 @@ try {
   const protectedResult = await call({ ids: ['close-fails', 'orphan-live'], confirm: true, force: true }, '/delete', 400)
   assert.equal(protectedResult.results.every((r) => !r.ok), true)
   assert.deepEqual(detached, ['opened-idle', 'opened-archived'])
+
+  // ══════════ 第二批数据保护修复验证 ══════════
+  // 1. diskOnly（日志版本高于当前 DSH 可读上限）硬防线：直接 POST /delete 也不能删
+  const futureDir = join(testHome, 'sessions', 'test-workspace', 'future-only')
+  mkdirSync(futureDir, { recursive: true })
+  writeFileSync(join(futureDir, 'session.v999.jsonl'), JSON.stringify({ type: 'session', version: 999, id: 'future-only', createdAt: 1 }) + '\n')
+  const diskDel = await call({ ids: ['future-only'], confirm: true }, '/delete', 400)
+  assert.equal(diskDel.results[0].ok, false, 'diskOnly 会话必须拒绝删除')
+  assert.match(String(diskDel.results[0].error), /只读会话|拒绝删除/)
+  assert.equal(existsSync(join(futureDir, 'session.v999.jsonl')), true, 'diskOnly 日志文件绝不能被物理删除')
+
+  // 2. 信任栅栏收紧：Origin null、same-site、Origin 端口不一致一律 403
+  await denied('Origin null', { host: '127.0.0.1:3080', origin: 'null' })
+  await denied('same-site 跨源', { host: '127.0.0.1:3080', 'sec-fetch-site': 'same-site' })
+  await denied('Origin 端口与 Host 不一致', { host: '127.0.0.1:3080', origin: 'http://127.0.0.1:9999' })
+  // sec-fetch-site: none（如直接导航/curl）放行
+  await call({ confirm: false, ids: [] }, '/prune', 200, { host: '127.0.0.1:3080', 'sec-fetch-site': 'none' })
+  // DSHW_ADMIN_HOSTS 支持 host:port 精确匹配
+  const prevEnvHosts = process.env.DSHW_ADMIN_HOSTS
+  try {
+    process.env.DSHW_ADMIN_HOSTS = 'panel.example.test:8080'
+    await denied('DSHW_ADMIN_HOSTS 指定端口不匹配', { host: 'panel.example.test:9090' })
+    await call({ confirm: false, ids: [] }, '/prune', 200, { host: 'panel.example.test:8080' })
+  } finally {
+    if (prevEnvHosts === undefined) delete process.env.DSHW_ADMIN_HOSTS
+    else process.env.DSHW_ADMIN_HOSTS = prevEnvHosts
+  }
+
+  // 3. 优先调用官方 registry.unarchiveSession，而非裸 setState
+  const officialUnarchived = []
+  const realArchived = services.workspaceRegistry.archivedSessionIds
+  services.workspaceRegistry.archivedSessionIds = [...new Set([...realArchived, 'archived-ghost-test'])]
+  services.workspaceRegistry.unarchiveSession = async (id) => {
+    officialUnarchived.push(id)
+    services.workspaceRegistry.archivedSessionIds = services.workspaceRegistry.archivedSessionIds.filter((x) => x !== id)
+  }
+  try {
+    const restoreRes = await call({ ids: ['archived-ghost-test'] }, '/restore-archive')
+    assert.equal(restoreRes.ok, true)
+    assert.deepEqual(restoreRes.restored, ['archived-ghost-test'])
+    assert.deepEqual(officialUnarchived, ['archived-ghost-test'])
+  } finally {
+    delete services.workspaceRegistry.unarchiveSession
+    services.workspaceRegistry.archivedSessionIds = realArchived
+  }
+
+  // 4. 自动删除按「归档时长」而非 lastPromptAt：刚归档的老会话绝不立刻删
+  const nowMs = Date.now()
+  const oldDay = 20 * 86_400_000
+  const oldCorpIds = ['old-just-archived', 'old-long-archived']
+  for (const id of oldCorpIds) {
+    const d = join(testHome, 'sessions', 'test-workspace', id)
+    mkdirSync(d, { recursive: true })
+    writeFileSync(join(d, 'session.v3.jsonl'), JSON.stringify({ type: 'session', version: 3, id, createdAt: nowMs - oldDay }) + '\n' + JSON.stringify({ type: 'user', message: { role: 'user', content: [{ type: 'text', text: 'hi' }] }, time: nowMs - oldDay }) + '\n')
+  }
+  const prevList = services.sessionQuery.listSessions
+  services.sessionQuery.listSessions = async () => [
+    ...await prevList(),
+    { header: { id: 'old-just-archived', createdAt: nowMs - oldDay }, live: false },
+    { header: { id: 'old-long-archived', createdAt: nowMs - oldDay }, live: false },
+  ]
+  services.workspaceRegistry.archivedSessionIds = [...realArchived, 'old-just-archived', 'old-long-archived']
+  mkdirSync(join(testHome, 'dsh-session-console'), { recursive: true })
+  writeFileSync(join(testHome, 'dsh-session-console', 'policy.json'), JSON.stringify({
+    autoArchiveEnabled: false, autoArchiveDays: 7, autoDeleteEnabled: true, autoDeleteDays: 7, autoDeleteSubagents: false, checkIntervalMin: 60,
+  }))
+  // 预置：old-long-archived 在 10 天前就已归档，old-just-archived 还没记录（本次首次同步，应为刚归档）
+  writeFileSync(join(testHome, 'dsh-session-console', 'archive-times.json'), JSON.stringify({ 'old-long-archived': nowMs - 10 * 86_400_000 }))
+  try {
+    const autoPreview = await call({ run: true, confirm: false }, '/policy')
+    assert.equal(autoPreview.ok, true)
+    const delIds = autoPreview.result.deleteCandidates.map((c) => c.id)
+    assert.equal(delIds.includes('old-long-archived'), true, '归档满 10 天的老会话应在删除候选里')
+    assert.equal(delIds.includes('old-just-archived'), false, '刚归档（尽管 20 天没提问）的会话绝不能立刻被删')
+    // 取消归档后 archive-times 里的对应条目在下次 run 时被清理
+    services.workspaceRegistry.archivedSessionIds = services.workspaceRegistry.archivedSessionIds.filter((x) => x !== 'old-long-archived')
+    await call({ run: true, confirm: false }, '/policy')
+    const savedTimes = JSON.parse(readFileSync(join(testHome, 'dsh-session-console', 'archive-times.json'), 'utf8'))
+    assert.equal(savedTimes['old-long-archived'], undefined, '取消归档后归档时间记录应清除')
+    assert.equal(typeof savedTimes['old-just-archived'], 'number', '刚归档会话应写入归档时间')
+  } finally {
+    services.sessionQuery.listSessions = prevList
+    services.workspaceRegistry.archivedSessionIds = realArchived
+    writeFileSync(join(testHome, 'dsh-session-console', 'policy.json'), JSON.stringify({
+      autoArchiveEnabled: false, autoArchiveDays: 7, autoDeleteEnabled: false, autoDeleteDays: 7, autoDeleteSubagents: false, checkIntervalMin: 60,
+    }))
+  }
+
+  // ══════════ 第三批后端边角断言 ══════════
+  // 1. clampInt 对 null / 空串 / boolean 回落默认值，而不是夹成下限 1
+  const savedNullClamp = await call({ autoArchiveDays: null, checkIntervalMin: '' }, '/policy')
+  assert.equal(savedNullClamp.ok, true)
+  assert.equal(savedNullClamp.policy.autoArchiveDays, 7, 'autoArchiveDays: null 应回落默认值 7 而非夹到 1')
+  assert.equal(savedNullClamp.policy.checkIntervalMin, 60, 'checkIntervalMin: "" 应回落默认值 60')
+
+  // 2. 非空坏 JSON 返回 400（不再静默当成 {} 继续执行写操作）
+  const badJson = await callRaw('{not valid json', '/policy', 400)
+  assert.equal(badJson.ok, false)
+  const badArchiveJson = await callRaw('{broken', '/archive', 400)
+  assert.equal(badArchiveJson.ok, false, '/archive 坏 JSON 应返回 400')
+
+  // 3. 请求体超 256KB 返回 413
+  const oversized = await callRaw('{"pad":"' + 'x'.repeat(300 * 1024) + '"}', '/prune', 413)
+  assert.equal(oversized.ok, false)
+
+  // 4. savePolicy 写盘失败必须向上报错（HTTP 500），且原策略文件不被破坏
+  const policyDir = join(testHome, 'dsh-session-console')
+  const policyFile = join(policyDir, 'policy.json')
+  rmSync(policyFile)
+  mkdirSync(policyFile, { recursive: true }) // 同名目录占位 → rename(tmp, policyFile) 失败
+  const writeFail = await call({ autoArchiveDays: 9 }, '/policy', 500)
+  assert.equal(writeFail.ok, false)
+  assert.match(String(writeFail.error), /策略写入失败/)
+  rmSync(policyFile, { recursive: true, force: true })
+  writeFileSync(policyFile, JSON.stringify({
+    autoArchiveEnabled: false, autoArchiveDays: 7, autoDeleteEnabled: false, autoDeleteDays: 7, autoDeleteSubagents: false, checkIntervalMin: 60,
+  }))
+
   console.log('prune + inactive subagents + batch deletion + archive protections PASS')
 } finally {
   rmSync(testHome, { recursive: true, force: true })

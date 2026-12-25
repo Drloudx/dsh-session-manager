@@ -69,6 +69,6 @@
     "watch": "node scripts/build.mjs --watch",
     "typecheck": "node scripts/build.mjs --noEmit",
     "smoke": "node scripts/smoke-client.mjs",
-    "test": "node scripts/check-client.mjs && node scripts/check-prune.mjs"
+    "test": "node scripts/check-client.mjs && node scripts/check-prune.mjs && node scripts/check-client-interactions.mjs"
   }
 }
